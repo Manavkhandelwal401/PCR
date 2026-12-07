@@ -40,9 +40,6 @@ public class AuthController {
     @Value("${github.oauth.redirect-uri}")
     private String githubRedirectUri;
 
-    @Value("${google.oauth.client-id:}")
-    private String googleClientId;
-
     /**
      * Generate secure signed OAuth state token for GitHub OAuth flow
      * GET /api/v1/auth/github/state
@@ -630,117 +627,6 @@ public class AuthController {
             }
         }
         return repositories;
-    }
-
-    /**
-     * 6. Google Sign In / Sign Up Endpoint
-     * Verifies either a Google ID token (credential) via Google tokeninfo API
-     * OR a Google OAuth2 access token (accessToken) via Google userinfo API,
-     * provisions or authenticates the user, and issues a PCR JWT token.
-     * POST /api/v1/auth/google/signin
-     */
-    @PostMapping("/google/signin")
-    public ResponseEntity<?> handleGoogleSignIn(@RequestBody java.util.Map<String, String> request) {
-        String credential = request.get("credential");
-        String accessToken = request.get("accessToken");
-        if ((credential == null || credential.isBlank()) && (accessToken == null || accessToken.isBlank())) {
-            return ResponseEntity.badRequest().body(AuthResponse.ofError("Google credential or access token is required."));
-        }
-
-        try {
-            java.util.Map payload;
-            if (credential != null && !credential.isBlank()) {
-                // Verify Google ID token using Google's tokeninfo API
-                String verifyUrl = "https://oauth2.googleapis.com/tokeninfo?id_token=" +
-                        java.net.URLEncoder.encode(credential.trim(), java.nio.charset.StandardCharsets.UTF_8);
-                ResponseEntity<java.util.Map> response = restTemplate.getForEntity(verifyUrl, java.util.Map.class);
-                payload = response.getBody();
-
-                if (payload != null && googleClientId != null && !googleClientId.isBlank()) {
-                    Object aud = payload.get("aud");
-                    if (aud == null || !googleClientId.trim().equals(String.valueOf(aud).trim())) {
-                        return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
-                                .body(AuthResponse.ofError("Google token audience mismatch."));
-                    }
-                }
-            } else {
-                // Verify Google OAuth2 access token using Google's userinfo API
-                org.springframework.http.HttpHeaders headers = new org.springframework.http.HttpHeaders();
-                headers.setBearerAuth(accessToken.trim());
-                org.springframework.http.HttpEntity<Void> entity = new org.springframework.http.HttpEntity<>(headers);
-                ResponseEntity<java.util.Map> response = restTemplate.exchange(
-                        "https://www.googleapis.com/oauth2/v3/userinfo",
-                        org.springframework.http.HttpMethod.GET,
-                        entity,
-                        java.util.Map.class
-                );
-                payload = response.getBody();
-            }
-
-            if (payload == null || !payload.containsKey("email")) {
-                return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
-                        .body(AuthResponse.ofError("Invalid or expired Google authentication token."));
-            }
-
-            String email = ((String) payload.get("email")).toLowerCase().trim();
-            String name = (String) payload.get("name");
-            Boolean emailVerified = Boolean.parseBoolean(String.valueOf(payload.get("email_verified")));
-
-            if (!Boolean.TRUE.equals(emailVerified)) {
-                return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
-                        .body(AuthResponse.ofError("Google account email is not verified."));
-            }
-
-            // Find or create User in PostgreSQL
-            User user;
-            Optional<User> userOpt = userRepository.findByEmail(email);
-            if (userOpt.isPresent()) {
-                user = userOpt.get();
-                if (!user.isEnabled()) {
-                    return ResponseEntity.status(HttpStatus.FORBIDDEN)
-                            .body(AuthResponse.ofError("Your account has been disabled."));
-                }
-                if (user.getName() == null && name != null) {
-                    user.setName(name);
-                    userRepository.save(user);
-                }
-            } else {
-                // Extract clean initial username
-                String baseUsername = email.contains("@") ? email.substring(0, email.indexOf("@")).replaceAll("[^a-z0-9_]", "") : "user";
-                if (baseUsername.length() < 3) baseUsername = baseUsername + "_dev";
-                String candidateUsername = baseUsername;
-                if (userRepository.existsByUsernameIgnoreCase(candidateUsername)) {
-                    candidateUsername = candidateUsername + "_" + (System.currentTimeMillis() % 10000);
-                }
-
-                user = User.builder()
-                        .email(email)
-                        .name(name != null ? name : baseUsername)
-                        .username(candidateUsername)
-                        .password(passwordEncoder.encode(java.util.UUID.randomUUID().toString()))
-                        .role("ROLE_USER")
-                        .enabled(true)
-                        .build();
-                userRepository.save(user);
-            }
-
-            // Mint PCR JWT token
-            String jwtToken = authService.generateUserToken(user.getEmail(), user.getRole());
-
-            return ResponseEntity.ok(AuthResponse.ofSuccess(
-                    "Signed in with Google successfully.",
-                    jwtToken,
-                    user.getEmail(),
-                    user.getRole(),
-                    user.getName(),
-                    user.getUsername()
-            ));
-        } catch (Exception e) {
-            log.warn("Google authentication failed: {}", e.getMessage());
-            return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(
-                    AuthResponse.ofError("Google authentication failed: " + e.getMessage())
-            );
-        }
     }
 
     /**

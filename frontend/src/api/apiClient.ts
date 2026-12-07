@@ -42,7 +42,6 @@ apiClient.interceptors.response.use(
       const isAuthEndpoint =
         requestUrl.includes('/auth/signin') ||
         requestUrl.includes('/auth/signup/') ||
-        requestUrl.includes('/auth/google/signin') ||
         requestUrl.includes('/auth/github/callback') ||
         requestUrl.includes('/auth/github/state') ||
         requestUrl.includes('/auth/auth-check') ||

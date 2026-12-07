@@ -1,7 +1,7 @@
 /**
  * @file src/pages/SettingsPage.tsx
  * @description Developer & Organization settings console including:
- * 1. Personal Information section (Candidate / User details dynamically fetched from GitHub / Google / Email signin).
+ * 1. Personal Information section (Candidate / User details dynamically fetched from GitHub / Email signin).
  * 2. Review Preferences (Severity gating & GitHub App status).
  */
 
@@ -62,8 +62,7 @@ export const SettingsPage: React.FC = () => {
     return localStorage.getItem(USER_USERNAME_KEY) || localStorage.getItem('pcr_user_username') || '';
   });
 
-  // Determine auth provider (google, github, or direct email signup)
-  const isGoogleUser = userEmail.includes('google') || localStorage.getItem('pcr_auth_provider') === 'google';
+  // Determine auth provider (github or direct email signup)
   const isGithubDirectUser = userEmail.includes('github') || localStorage.getItem('pcr_auth_provider') === 'github';
 
   // Stored GitHub connected profile (isolated per user)
@@ -156,8 +155,7 @@ export const SettingsPage: React.FC = () => {
   // Compute displayed values according to priority:
   // 1. If GitHub is connected -> fetch exact name & username from GitHub profile
   // 2. Custom edited name / username saved by candidate
-  // 3. If Google login -> extract Google Name, Username & email
-  // 4. Default fallback: "Candidate <Prefix>" & "@candidate_<prefix>"
+  // 3. Default fallback: "Candidate <Prefix>" & "@candidate_<prefix>"
   let displayName = '';
   let displayUsername = '';
   let displayGithubId = '';
@@ -174,10 +172,6 @@ export const SettingsPage: React.FC = () => {
     displayUsername = emailPrefix;
     displayName = emailPrefix.charAt(0).toUpperCase() + emailPrefix.slice(1);
     displayGithubId = emailPrefix;
-  } else if (isGoogleUser) {
-    displayName = emailPrefix.split('.')[0] ? emailPrefix.split('.')[0].charAt(0).toUpperCase() + emailPrefix.split('.')[0].slice(1) : 'Google User';
-    displayUsername = emailPrefix;
-    displayGithubId = '';
   } else {
     // Normal email signup without GitHub connected
     displayName = `Candidate ${emailPrefix.charAt(0).toUpperCase() + emailPrefix.slice(1)}`;

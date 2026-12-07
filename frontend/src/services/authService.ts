@@ -177,29 +177,6 @@ export const authService = {
   },
 
   /**
-   * Google Sign-in / Sign-up with Google ID token (credential) or OAuth2 accessToken
-   * POST /api/v1/auth/google/signin
-   */
-  async signInWithGoogle(payload: string | { credential?: string; accessToken?: string }): Promise<AuthResponse> {
-    try {
-      const body = typeof payload === 'string' ? { credential: payload } : payload;
-      const res = await apiClient.post<AuthResponse>('/auth/google/signin', body);
-      const data = res.data;
-
-      if (data.token) {
-        localStorage.setItem('pcr_token', data.token);
-        localStorage.setItem('pcr_auth_provider', 'google');
-        if (data.email) localStorage.setItem('pcr_user_email', data.email);
-        if (data.name) localStorage.setItem('pcr_user_name', data.name);
-        if (data.username) localStorage.setItem('pcr_user_username', data.username);
-      }
-      return data;
-    } catch (err: any) {
-      throw new Error(extractAuthError(err, 'Google authentication failed.'));
-    }
-  },
-
-  /**
    * Generate secure OAuth state token for GitHub flow
    * GET /api/v1/auth/github/state
    */
@@ -216,7 +193,7 @@ export const authService = {
   },
 
   /**
-   * Clears local authentication state and notifies Google GIS / backend cleanly
+   * Clears local authentication state and notifies backend cleanly
    */
   signOut(): void {
     localStorage.removeItem('pcr_token');
@@ -230,12 +207,6 @@ export const authService = {
     sessionStorage.removeItem('pcr_oauth_state');
     sessionStorage.removeItem('pcr_oauth_exchanged_code');
     sessionStorage.removeItem('pcr_auth_redirect');
-
-    try {
-      (window as any).google?.accounts?.id?.disableAutoSelect?.();
-    } catch {
-      // ignore if GIS not loaded
-    }
 
     apiClient.post('/auth/signout').catch(() => {
       // Stateless JWT logout already cleared client session
