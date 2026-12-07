@@ -78,9 +78,7 @@ public class AuthController {
         } catch (Exception e) {
             log.error("Failed to send verification OTP to {}: {}", email, e.getMessage());
             return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
-                    .body(AuthResponse.ofError(e.getMessage() != null
-                            ? e.getMessage()
-                            : "Unable to send verification code right now."));
+                    .body(AuthResponse.ofError("Unable to send verification code right now. Please try again later."));
         }
     }
 

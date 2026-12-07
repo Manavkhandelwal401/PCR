@@ -37,11 +37,14 @@ public class AuthService {
     @Value("${spring.mail.password:}")
     private String mailPassword;
 
-    @Value("${resend.api.key:}")
-    private String resendApiKey;
+    @Value("${brevo.api.key:${BREVO_API_KEY:}}")
+    private String brevoApiKey;
 
-    @Value("${resend.from:onboarding@resend.dev}")
-    private String resendFrom;
+    @Value("${brevo.sender.email:${BREVO_SENDER_EMAIL:}}")
+    private String brevoSenderEmail;
+
+    @Value("${brevo.sender.name:${BREVO_SENDER_NAME:Phantom Code Reviewer}}")
+    private String brevoSenderName;
 
     @Autowired(required = false)
     private RestTemplate restTemplate;
@@ -80,7 +83,7 @@ public class AuthService {
     public record OtpRecord(String otp, long expiryTimeMillis) {}
 
     /**
-     * Generates a 6-digit OTP, sends verification email (Resend API or SMTP), and stores in memory (5 mins expiry).
+     * Generates a 6-digit OTP, sends verification email (Brevo API or SMTP), and stores in memory (5 mins expiry).
      */
     public String generateAndSendOtp(String email) {
         String normalizedEmail = email.toLowerCase().trim();
@@ -104,39 +107,45 @@ public class AuthService {
         String htmlBody = buildOtpHtml(otp);
         String subject = "Your PCR Verification Code: " + otp;
 
-        // 1. Prefer Resend HTTPS API when configured (works on Render free tier where SMTP ports are blocked)
-        if (resendApiKey != null && !resendApiKey.isBlank()) {
+        // 1. Prefer Brevo Transactional Email HTTPS API when configured (works on Render free tier where SMTP ports are blocked)
+        if (brevoApiKey != null && !brevoApiKey.isBlank()) {
+            if (brevoSenderEmail == null || brevoSenderEmail.isBlank()) {
+                System.err.println("--> [PCR-MAIL-ERROR] BREVO_SENDER_EMAIL is missing while BREVO_API_KEY is set.");
+                throw new IllegalStateException("Verification email service is not configured properly.");
+            }
             try {
                 RestTemplate client = restTemplate != null ? restTemplate : new RestTemplate();
                 HttpHeaders headers = new HttpHeaders();
-                headers.setBearerAuth(resendApiKey.trim());
+                headers.set("api-key", brevoApiKey.trim());
+                headers.setAccept(List.of(MediaType.APPLICATION_JSON));
                 headers.setContentType(MediaType.APPLICATION_JSON);
 
-                String fromAddress = (resendFrom != null && !resendFrom.isBlank())
-                        ? resendFrom.trim()
-                        : "onboarding@resend.dev";
+                String senderName = (brevoSenderName != null && !brevoSenderName.isBlank())
+                        ? brevoSenderName.trim()
+                        : "Phantom Code Reviewer";
 
                 Map<String, Object> payload = Map.of(
-                        "from", fromAddress,
-                        "to", List.of(recipientEmail),
+                        "sender", Map.of(
+                                "name", senderName,
+                                "email", brevoSenderEmail.trim()
+                        ),
+                        "to", List.of(Map.of("email", recipientEmail)),
                         "subject", subject,
-                        "html", htmlBody
+                        "htmlContent", htmlBody
                 );
 
-                client.postForEntity("https://api.resend.com/emails", new HttpEntity<>(payload, headers), Map.class);
-                System.out.println("--> [PCR-MAIL] Successfully dispatched OTP email via Resend to: " + recipientEmail);
+                client.postForEntity("https://api.brevo.com/v3/smtp/email", new HttpEntity<>(payload, headers), Map.class);
+                System.out.println("--> [PCR-MAIL] Successfully dispatched OTP email via Brevo to: " + recipientEmail);
                 return;
             } catch (Exception e) {
-                System.err.println("--> [PCR-MAIL-ERROR] Resend API failed for " + recipientEmail + ": " + e.getMessage());
-                throw new IllegalStateException("Failed to send verification email via Resend: " + e.getMessage(), e);
+                System.err.println("--> [PCR-MAIL-ERROR] Brevo API failed for " + recipientEmail + ": " + e.getClass().getSimpleName());
+                throw new IllegalStateException("Unable to send verification code right now. Please try again later.", e);
             }
         }
 
         // 2. Fallback to Spring JavaMailSender (Gmail SMTP)
         if (mailSender == null || mailFrom == null || mailFrom.isBlank() || mailPassword == null || mailPassword.isBlank()) {
-            throw new IllegalStateException(
-                    "Verification email service is not configured. Configure RESEND_API_KEY or SPRING_MAIL_USERNAME and SPRING_MAIL_PASSWORD."
-            );
+            throw new IllegalStateException("Verification email service is not configured right now.");
         }
 
         try {
@@ -152,11 +161,8 @@ public class AuthService {
             mailSender.send(message);
             System.out.println("--> [PCR-MAIL] Successfully dispatched OTP email via SMTP to: " + recipientEmail);
         } catch (Exception e) {
-            System.err.println("--> [PCR-MAIL-ERROR] Failed to send SMTP email to " + recipientEmail + ": " + e.getMessage());
-            throw new IllegalStateException(
-                    "Unable to send verification email via SMTP. Check mail credentials or outbound SMTP access (or set RESEND_API_KEY).",
-                    e
-            );
+            System.err.println("--> [PCR-MAIL-ERROR] Failed to send SMTP email to " + recipientEmail + ": " + e.getClass().getSimpleName());
+            throw new IllegalStateException("Unable to send verification code right now. Please try again later.", e);
         }
     }
 
