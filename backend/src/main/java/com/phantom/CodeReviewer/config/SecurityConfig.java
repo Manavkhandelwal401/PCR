@@ -28,6 +28,7 @@ public class SecurityConfig {
                         .requestMatchers("/api/v1/reviews/**").permitAll()
                         .requestMatchers("/api/v1/analytics/**").permitAll()
                         .requestMatchers("/api/v1/repositories/**").permitAll()
+                        .requestMatchers("/api/v1/health").permitAll()
                         .requestMatchers("/error").permitAll()
                         .anyRequest().authenticated()
                 );
