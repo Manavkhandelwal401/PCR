@@ -3,17 +3,26 @@ package com.phantom.CodeReviewer.service;
 import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.Jwts;
 import io.jsonwebtoken.security.Keys;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpEntity;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
 import org.springframework.stereotype.Service;
+import org.springframework.web.client.RestTemplate;
 
 import javax.crypto.SecretKey;
 import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
 import java.util.Date;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 @Service
 public class AuthService {
+
+    private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 
     // In-memory thread-safe storage for OTPs: email -> OtpRecord
     private final Map<String, OtpRecord> otpStore = new ConcurrentHashMap<>();
@@ -22,8 +31,20 @@ public class AuthService {
     private final long tokenValidityMs = 1000L * 60 * 60 * 24; // 24 hours
     private final org.springframework.mail.javamail.JavaMailSender mailSender;
 
-    @Value("${spring.mail.username:manavkhandelwal06@gmail.com}")
+    @Value("${spring.mail.username:}")
     private String mailFrom;
+
+    @Value("${spring.mail.password:}")
+    private String mailPassword;
+
+    @Value("${resend.api.key:}")
+    private String resendApiKey;
+
+    @Value("${resend.from:onboarding@resend.dev}")
+    private String resendFrom;
+
+    @Autowired(required = false)
+    private RestTemplate restTemplate;
 
     public AuthService(
             @Value("${app.jwt.secret:${APP_JWT_SECRET:}}") String jwtSecret,
@@ -59,31 +80,63 @@ public class AuthService {
     public record OtpRecord(String otp, long expiryTimeMillis) {}
 
     /**
-     * Generates a 6-digit OTP, sends real email via Gmail SMTP, and stores in memory (5 mins expiry).
+     * Generates a 6-digit OTP, sends verification email (Resend API or SMTP), and stores in memory (5 mins expiry).
      */
     public String generateAndSendOtp(String email) {
-        // Generate 6-digit OTP (e.g. 100000 - 999999)
-        int randomPin = (int) (Math.random() * 900000) + 100000;
+        String normalizedEmail = email.toLowerCase().trim();
+        int randomPin = 100000 + SECURE_RANDOM.nextInt(900000);
         String otp = String.valueOf(randomPin);
         long expiry = System.currentTimeMillis() + (5 * 60 * 1000L); // 5 minutes
 
-        otpStore.put(email.toLowerCase().trim(), new OtpRecord(otp, expiry));
+        otpStore.put(normalizedEmail, new OtpRecord(otp, expiry));
 
-        System.out.println("=================================================");
-        System.out.println(" [PCR AUTH SERVICE] Generated OTP for: " + email);
-        System.out.println(" --> CODE: " + otp + " (Expires in 5 minutes)");
-        System.out.println("=================================================");
-
-        // Send real email via JavaMailSender
-        sendOtpEmail(email, otp);
+        try {
+            sendOtpEmail(normalizedEmail, otp);
+        } catch (RuntimeException ex) {
+            otpStore.remove(normalizedEmail);
+            throw ex;
+        }
 
         return otp;
     }
 
     private void sendOtpEmail(String recipientEmail, String otp) {
-        if (mailSender == null) {
-            System.err.println("Notice: JavaMailSender not configured, OTP printed to console.");
-            return;
+        String htmlBody = buildOtpHtml(otp);
+        String subject = "Your PCR Verification Code: " + otp;
+
+        // 1. Prefer Resend HTTPS API when configured (works on Render free tier where SMTP ports are blocked)
+        if (resendApiKey != null && !resendApiKey.isBlank()) {
+            try {
+                RestTemplate client = restTemplate != null ? restTemplate : new RestTemplate();
+                HttpHeaders headers = new HttpHeaders();
+                headers.setBearerAuth(resendApiKey.trim());
+                headers.setContentType(MediaType.APPLICATION_JSON);
+
+                String fromAddress = (resendFrom != null && !resendFrom.isBlank())
+                        ? resendFrom.trim()
+                        : "onboarding@resend.dev";
+
+                Map<String, Object> payload = Map.of(
+                        "from", fromAddress,
+                        "to", List.of(recipientEmail),
+                        "subject", subject,
+                        "html", htmlBody
+                );
+
+                client.postForEntity("https://api.resend.com/emails", new HttpEntity<>(payload, headers), Map.class);
+                System.out.println("--> [PCR-MAIL] Successfully dispatched OTP email via Resend to: " + recipientEmail);
+                return;
+            } catch (Exception e) {
+                System.err.println("--> [PCR-MAIL-ERROR] Resend API failed for " + recipientEmail + ": " + e.getMessage());
+                throw new IllegalStateException("Failed to send verification email via Resend: " + e.getMessage(), e);
+            }
+        }
+
+        // 2. Fallback to Spring JavaMailSender (Gmail SMTP)
+        if (mailSender == null || mailFrom == null || mailFrom.isBlank() || mailPassword == null || mailPassword.isBlank()) {
+            throw new IllegalStateException(
+                    "Verification email service is not configured. Configure RESEND_API_KEY or SPRING_MAIL_USERNAME and SPRING_MAIL_PASSWORD."
+            );
         }
 
         try {
@@ -91,11 +144,24 @@ public class AuthService {
             org.springframework.mail.javamail.MimeMessageHelper helper =
                     new org.springframework.mail.javamail.MimeMessageHelper(message, true, "UTF-8");
 
-            helper.setFrom(mailFrom, "Phantom Code Reviewer (PCR)");
+            helper.setFrom(mailFrom.trim(), "Phantom Code Reviewer (PCR)");
             helper.setTo(recipientEmail);
-            helper.setSubject("Your PCR Verification Code: " + otp);
+            helper.setSubject(subject);
+            helper.setText(htmlBody, true);
 
-            String htmlBody = """
+            mailSender.send(message);
+            System.out.println("--> [PCR-MAIL] Successfully dispatched OTP email via SMTP to: " + recipientEmail);
+        } catch (Exception e) {
+            System.err.println("--> [PCR-MAIL-ERROR] Failed to send SMTP email to " + recipientEmail + ": " + e.getMessage());
+            throw new IllegalStateException(
+                    "Unable to send verification email via SMTP. Check mail credentials or outbound SMTP access (or set RESEND_API_KEY).",
+                    e
+            );
+        }
+    }
+
+    private String buildOtpHtml(String otp) {
+        return """
                 <!DOCTYPE html>
                 <html>
                 <head>
@@ -131,14 +197,6 @@ public class AuthService {
                 </body>
                 </html>
                 """.formatted(otp);
-
-            helper.setText(htmlBody, true);
-
-            mailSender.send(message);
-            System.out.println("--> [PCR-MAIL] Successfully dispatched OTP email to: " + recipientEmail);
-        } catch (Exception e) {
-            System.err.println("--> [PCR-MAIL-ERROR] Failed to send email to " + recipientEmail + ": " + e.getMessage());
-        }
     }
 
     /**

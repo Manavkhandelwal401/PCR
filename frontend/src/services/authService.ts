@@ -33,6 +33,17 @@ export interface UsernameCheckResult {
 
 
 
+function extractAuthError(err: any, fallback: string): string {
+  if (!err?.response) {
+    return 'Unable to reach the authentication server. Please verify the backend is running.';
+  }
+  const serverMsg = err.response?.data?.message || err.response?.data?.error;
+  if (!serverMsg || serverMsg === 'Internal Server Error') {
+    return fallback;
+  }
+  return serverMsg;
+}
+
 export const authService = {
   /**
    * Step 1: Send OTP to email during registration
@@ -43,11 +54,9 @@ export const authService = {
       const res = await apiClient.post<AuthResponse>('/auth/signup/send-otp', { email, password });
       return res.data;
     } catch (err: any) {
-      let serverMsg = err.response?.data?.message || err.response?.data?.error;
-      if (!serverMsg || serverMsg === 'Internal Server Error' || serverMsg.includes('500')) {
-        serverMsg = 'Service temporarily unavailable. If you already have an account, please Sign In instead.';
-      }
-      throw new Error(serverMsg);
+      throw new Error(
+        extractAuthError(err, 'Unable to send verification code right now. Please try again.')
+      );
     }
   },
 
@@ -63,16 +72,15 @@ export const authService = {
       if (data.token) {
         localStorage.setItem('pcr_token', data.token);
         localStorage.setItem('pcr_user_email', data.email || email);
+        localStorage.setItem('pcr_auth_provider', 'email');
         if (data.name) localStorage.setItem('pcr_user_name', data.name);
         if (data.username) localStorage.setItem('pcr_user_username', data.username);
       }
       return data;
     } catch (err: any) {
-      let serverMsg = err.response?.data?.message || err.response?.data?.error;
-      if (!serverMsg || serverMsg === 'Internal Server Error') {
-        serverMsg = 'OTP verification failed. Please check the code or request a new OTP.';
-      }
-      throw new Error(serverMsg);
+      throw new Error(
+        extractAuthError(err, 'OTP verification failed. Please check the code or request a new OTP.')
+      );
     }
   },
 
@@ -94,16 +102,15 @@ export const authService = {
         }
         localStorage.setItem('pcr_token', data.token);
         localStorage.setItem('pcr_user_email', data.email || email);
+        localStorage.setItem('pcr_auth_provider', 'email');
         if (data.name) localStorage.setItem('pcr_user_name', data.name);
         if (data.username) localStorage.setItem('pcr_user_username', data.username);
       }
       return data;
     } catch (err: any) {
-      let serverMsg = err.response?.data?.message || err.response?.data?.error;
-      if (!serverMsg || serverMsg === 'Internal Server Error') {
-        serverMsg = 'Invalid email or password. Please verify your credentials.';
-      }
-      throw new Error(serverMsg);
+      throw new Error(
+        extractAuthError(err, 'Invalid email or password. Please verify your credentials.')
+      );
     }
   },
 
@@ -170,24 +177,25 @@ export const authService = {
   },
 
   /**
-   * Google Sign-in / Sign-up with Google credential (ID token)
+   * Google Sign-in / Sign-up with Google ID token (credential) or OAuth2 accessToken
    * POST /api/v1/auth/google/signin
    */
-  async signInWithGoogle(credential: string): Promise<AuthResponse> {
+  async signInWithGoogle(payload: string | { credential?: string; accessToken?: string }): Promise<AuthResponse> {
     try {
-      const res = await apiClient.post<AuthResponse>('/auth/google/signin', { credential });
+      const body = typeof payload === 'string' ? { credential: payload } : payload;
+      const res = await apiClient.post<AuthResponse>('/auth/google/signin', body);
       const data = res.data;
 
       if (data.token) {
         localStorage.setItem('pcr_token', data.token);
+        localStorage.setItem('pcr_auth_provider', 'google');
         if (data.email) localStorage.setItem('pcr_user_email', data.email);
         if (data.name) localStorage.setItem('pcr_user_name', data.name);
         if (data.username) localStorage.setItem('pcr_user_username', data.username);
       }
       return data;
     } catch (err: any) {
-      const serverMsg = err.response?.data?.message || err.response?.data?.error || err.message;
-      throw new Error(serverMsg || 'Google authentication failed.');
+      throw new Error(extractAuthError(err, 'Google authentication failed.'));
     }
   },
 
@@ -196,20 +204,41 @@ export const authService = {
    * GET /api/v1/auth/github/state
    */
   async getGithubOAuthState(): Promise<string> {
-    const res = await apiClient.get<{ state: string }>('/auth/github/state');
-    if (!res.data?.state) {
-      throw new Error('Server did not return a valid signed OAuth state.');
+    try {
+      const res = await apiClient.get<{ state: string }>('/auth/github/state');
+      if (!res.data?.state) {
+        throw new Error('Server did not return a valid signed OAuth state.');
+      }
+      return res.data.state;
+    } catch (err: any) {
+      throw new Error(extractAuthError(err, 'Could not initiate GitHub authorization.'));
     }
-    return res.data.state;
   },
 
   /**
-   * Clears local authentication state
+   * Clears local authentication state and notifies Google GIS / backend cleanly
    */
   signOut(): void {
     localStorage.removeItem('pcr_token');
+    localStorage.removeItem('pcr_auth_token');
     localStorage.removeItem('pcr_user_email');
     localStorage.removeItem('pcr_user_name');
     localStorage.removeItem('pcr_user_username');
+    localStorage.removeItem('pcr_auth_provider');
+    localStorage.removeItem('pcr_oauth_state');
+
+    sessionStorage.removeItem('pcr_oauth_state');
+    sessionStorage.removeItem('pcr_oauth_exchanged_code');
+    sessionStorage.removeItem('pcr_auth_redirect');
+
+    try {
+      (window as any).google?.accounts?.id?.disableAutoSelect?.();
+    } catch {
+      // ignore if GIS not loaded
+    }
+
+    apiClient.post('/auth/signout').catch(() => {
+      // Stateless JWT logout already cleared client session
+    });
   },
 };

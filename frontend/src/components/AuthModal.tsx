@@ -211,9 +211,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         // Mark that OAuth was initiated from modal for auto-routing to dashboard
         sessionStorage.setItem('pcr_auth_redirect', 'dashboard');
 
-        const authUrl = `https://github.com/login/oauth/authorize?client_id=${GITHUB_OAUTH_CLIENT_ID}&redirect_uri=${encodeURIComponent(
+        const authUrl = `https://github.com/login/oauth/authorize?client_id=${encodeURIComponent(
+          GITHUB_OAUTH_CLIENT_ID
+        )}&redirect_uri=${encodeURIComponent(
           GITHUB_OAUTH_REDIRECT_URI
-        )}&scope=${encodeURIComponent('read:user user:email repo')}&state=${encodeURIComponent(state)}&prompt=select_account`;
+        )}&scope=${encodeURIComponent('read:user user:email repo')}&state=${encodeURIComponent(state)}`;
 
         window.location.href = authUrl;
       } catch (err: any) {
@@ -226,15 +228,63 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     if (provider === 'google') {
       setIsProcessing(true);
       try {
-        // Check if Google GIS is available on window
         const win = window as any;
-        if (win.google && win.google.accounts && win.google.accounts.id) {
+
+        // Prefer GIS OAuth2 Token Client (uses Authorized JavaScript Origins without redirect_uri_mismatch)
+        if (win.google?.accounts?.oauth2?.initTokenClient) {
+          const tokenClient = win.google.accounts.oauth2.initTokenClient({
+            client_id: GOOGLE_CLIENT_ID,
+            scope: 'openid email profile',
+            callback: async (tokenResponse: any) => {
+              if (tokenResponse?.error) {
+                setErrorMessage(
+                  tokenResponse.error_description ||
+                    `Google sign-in error: ${tokenResponse.error}`
+                );
+                setIsProcessing(false);
+                return;
+              }
+              if (tokenResponse?.access_token) {
+                try {
+                  const res = await authService.signInWithGoogle({
+                    accessToken: tokenResponse.access_token,
+                  });
+                  setIsComplete(true);
+                  setTimeout(() => {
+                    if (onSuccess) onSuccess({ mode, email: res.email || 'google-user' });
+                    onClose();
+                  }, 800);
+                } catch (e: any) {
+                  setErrorMessage(e.message || 'Google sign-in failed on server.');
+                  setIsProcessing(false);
+                }
+              } else {
+                setErrorMessage('No access token returned by Google.');
+                setIsProcessing(false);
+              }
+            },
+            error_callback: (err: any) => {
+              const reason = err?.type === 'popup_closed'
+                ? 'Google sign-in popup was closed before completing.'
+                : err?.type === 'popup_failed_to_open'
+                  ? 'Popup blocked. Please allow popups for Google sign-in.'
+                  : err?.message || 'Google authorization could not be completed.';
+              setErrorMessage(reason);
+              setIsProcessing(false);
+            },
+          });
+          tokenClient.requestAccessToken({ prompt: 'select_account' });
+          return;
+        }
+
+        // Fallback to GIS One Tap ID token if oauth2 client is unavailable
+        if (win.google?.accounts?.id) {
           win.google.accounts.id.initialize({
             client_id: GOOGLE_CLIENT_ID,
             callback: async (response: any) => {
-              if (response.credential) {
+              if (response?.credential) {
                 try {
-                  const res = await authService.signInWithGoogle(response.credential);
+                  const res = await authService.signInWithGoogle({ credential: response.credential });
                   setIsComplete(true);
                   setTimeout(() => {
                     if (onSuccess) onSuccess({ mode, email: res.email || 'google-user' });
@@ -252,75 +302,20 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           });
           win.google.accounts.id.prompt((notification: any) => {
             if (notification.isNotDisplayed() || notification.isSkippedMoment()) {
-              // Fallback popup if one-tap prompt dismissed/blocked
-              openGooglePopupFallback();
+              setErrorMessage('Google Sign-In prompt was dismissed or blocked by browser settings.');
+              setIsProcessing(false);
             }
           });
-        } else {
-          openGooglePopupFallback();
+          return;
         }
+
+        setIsProcessing(false);
+        setErrorMessage('Google Sign-In library is still loading or blocked by your browser. Please retry or use Email / GitHub.');
       } catch (err: any) {
         setIsProcessing(false);
         setErrorMessage(err.message || 'Google sign-in error.');
       }
     }
-  };
-
-  const openGooglePopupFallback = () => {
-    // Standard OAuth 2.0 authorization URL for Google
-    const googleAuthUrl = `https://accounts.google.com/o/oauth2/v2/auth?client_id=${encodeURIComponent(
-      GOOGLE_CLIENT_ID
-    )}&redirect_uri=${encodeURIComponent(window.location.origin)}&response_type=id_token&scope=openid%20email%20profile&nonce=${Date.now()}`;
-
-    const width = 500;
-    const height = 600;
-    const left = window.screenX + (window.outerWidth - width) / 2;
-    const top = window.screenY + (window.outerHeight - height) / 2;
-
-    const popup = window.open(
-      googleAuthUrl,
-      'google_signin_popup',
-      `width=${width},height=${height},left=${left},top=${top}`
-    );
-
-    if (!popup) {
-      setIsProcessing(false);
-      setErrorMessage('Popup blocked. Please allow popups for Google sign-in.');
-      return;
-    }
-
-    const interval = setInterval(() => {
-      try {
-        if (!popup || popup.closed) {
-          clearInterval(interval);
-          setIsProcessing(false);
-          return;
-        }
-        if (popup.location.href.includes(window.location.origin)) {
-          const hash = popup.location.hash;
-          popup.close();
-          clearInterval(interval);
-          const params = new URLSearchParams(hash.replace('#', '?'));
-          const idToken = params.get('id_token');
-          if (idToken) {
-            authService.signInWithGoogle(idToken).then((res) => {
-              setIsComplete(true);
-              setTimeout(() => {
-                if (onSuccess) onSuccess({ mode, email: res.email || 'google-user' });
-                onClose();
-              }, 800);
-            }).catch((err) => {
-              setErrorMessage(err.message || 'Google sign-in failed.');
-              setIsProcessing(false);
-            });
-          } else {
-            setIsProcessing(false);
-          }
-        }
-      } catch {
-        // Cross-origin read security before redirect back to origin - safely ignore
-      }
-    }, 500);
   };
 
   return (

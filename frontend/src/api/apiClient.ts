@@ -38,13 +38,33 @@ apiClient.interceptors.response.use(
   (response) => response,
   (error: AxiosError) => {
     if (error.response && error.response.status === 401) {
-      // Clear all auth storage tokens
-      localStorage.removeItem('pcr_token');
-      localStorage.removeItem('pcr_user_email');
+      const requestUrl = error.config?.url || '';
+      const isAuthEndpoint =
+        requestUrl.includes('/auth/signin') ||
+        requestUrl.includes('/auth/signup/') ||
+        requestUrl.includes('/auth/google/signin') ||
+        requestUrl.includes('/auth/github/callback') ||
+        requestUrl.includes('/auth/github/state') ||
+        requestUrl.includes('/auth/auth-check') ||
+        requestUrl.includes('/auth/signout');
 
-      // Redirect to landing page if not already there
-      if (window.location.pathname !== '/') {
-        window.location.href = '/';
+      const search = typeof window !== 'undefined' ? window.location.search : '';
+      const pathname = typeof window !== 'undefined' ? window.location.pathname : '/';
+      const isOAuthCallback =
+        pathname === '/auth/callback' ||
+        search.includes('code=') ||
+        search.includes('error=');
+
+      if (!isAuthEndpoint && !isOAuthCallback) {
+        // Clear stale auth storage tokens on protected API 401s
+        localStorage.removeItem('pcr_token');
+        localStorage.removeItem('pcr_auth_token');
+        localStorage.removeItem('pcr_user_email');
+
+        // Redirect to landing page if not already there
+        if (pathname !== '/') {
+          window.location.href = '/';
+        }
       }
     }
     return Promise.reject(error);

@@ -40,6 +40,9 @@ public class AuthController {
     @Value("${github.oauth.redirect-uri}")
     private String githubRedirectUri;
 
+    @Value("${google.oauth.client-id:}")
+    private String googleClientId;
+
     /**
      * Generate secure signed OAuth state token for GitHub OAuth flow
      * GET /api/v1/auth/github/state
@@ -67,13 +70,21 @@ public class AuthController {
                     .body(AuthResponse.ofError("An account with this email already exists. Please sign in instead."));
         }
 
-        String otp = authService.generateAndSendOtp(email);
-        return ResponseEntity.ok(AuthResponse.ofSuccess(
-                null,
-                null,
-                email,
-                null
-        ));
+        try {
+            authService.generateAndSendOtp(email);
+            return ResponseEntity.ok(AuthResponse.ofSuccess(
+                    "Verification code sent to " + email + ".",
+                    null,
+                    email,
+                    null
+            ));
+        } catch (Exception e) {
+            log.error("Failed to send verification OTP to {}: {}", email, e.getMessage());
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(AuthResponse.ofError(e.getMessage() != null
+                            ? e.getMessage()
+                            : "Unable to send verification code right now."));
+        }
     }
 
     /**
@@ -175,12 +186,33 @@ public class AuthController {
             String email = claims.getSubject();
             String role = (String) claims.get("role");
 
-            Optional<User> userOpt = (email != null) ? userRepository.findByEmail(email.toLowerCase().trim()) : Optional.empty();
-            String name = userOpt.map(User::getName).orElse(null);
-            String username = userOpt.map(User::getUsername).orElse(null);
-            boolean githubConnected = userOpt.map(u -> u.getGithubAccessToken() != null && !u.getGithubAccessToken().isBlank()).orElse(false);
+            if (email == null || email.isBlank()) {
+                return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
+                        .body(new AuthCheckResponse(false, null, null, "Invalid session subject."));
+            }
 
-            return ResponseEntity.ok(new AuthCheckResponse(true, email, role, "Token is active", name, username, githubConnected));
+            Optional<User> userOpt = userRepository.findByEmail(email.toLowerCase().trim());
+            if (userOpt.isEmpty()) {
+                return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
+                        .body(new AuthCheckResponse(false, null, null, "User account not found. Please sign in again."));
+            }
+
+            User user = userOpt.get();
+            if (!user.isEnabled()) {
+                return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                        .body(new AuthCheckResponse(false, null, null, "Your account has been disabled."));
+            }
+
+            boolean githubConnected = user.getGithubAccessToken() != null && !user.getGithubAccessToken().isBlank();
+            return ResponseEntity.ok(new AuthCheckResponse(
+                    true,
+                    user.getEmail(),
+                    role != null ? role : user.getRole(),
+                    "Token is active",
+                    user.getName(),
+                    user.getUsername(),
+                    githubConnected
+            ));
         } catch (Exception e) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
                     .body(new AuthCheckResponse(false, null, null, "Token expired or invalid: " + e.getMessage()));
@@ -323,6 +355,11 @@ public class AuthController {
         String authenticatedEmail = authService.extractEmailFromAuthHeader(authHeader);
 
         try {
+            if (githubClientId == null || githubClientId.isBlank() || githubClientSecret == null || githubClientSecret.isBlank()) {
+                return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                        .body(java.util.Map.of("error", "GitHub OAuth is not configured on the server."));
+            }
+
             // 1. Exchange temporary authorization code for user access token
             String tokenUrl = "https://github.com/login/oauth/access_token";
             org.springframework.http.HttpHeaders headers = new org.springframework.http.HttpHeaders();
@@ -431,39 +468,15 @@ public class AuthController {
                         user.setName(ghName);
                     }
                     userRepository.save(user);
+                    jwtToken = authHeader.substring(7).trim();
                 } else {
-                    user = null;
+                    // Fallback if existing JWT pointed to a missing user record
+                    user = resolveOrProvisionGithubUser(ghEmail, ghName, ghLogin, accessToken);
+                    jwtToken = authService.generateUserToken(user.getEmail(), user.getRole());
                 }
-                jwtToken = authHeader.substring(7).trim();
             } else {
                 // Scenario B: 1-Click GitHub Sign In / Sign Up
-                Optional<User> userOpt = userRepository.findByEmail(ghEmail);
-                if (userOpt.isPresent()) {
-                    user = userOpt.get();
-                    user.setGithubAccessToken(accessToken);
-                    if (user.getName() == null && ghName != null) {
-                        user.setName(ghName);
-                    }
-                    userRepository.save(user);
-                } else {
-                    // Generate unique username
-                    String candidateUsername = (ghLogin != null ? ghLogin.toLowerCase().replaceAll("[^a-z0-9_]", "") : "user");
-                    if (candidateUsername.length() < 3) candidateUsername = candidateUsername + "_dev";
-                    if (userRepository.existsByUsernameIgnoreCase(candidateUsername)) {
-                        candidateUsername = candidateUsername + "_" + (System.currentTimeMillis() % 10000);
-                    }
-
-                    user = User.builder()
-                            .email(ghEmail)
-                            .name(ghName != null ? ghName : ghLogin)
-                            .username(candidateUsername)
-                            .password(passwordEncoder.encode(java.util.UUID.randomUUID().toString()))
-                            .role("ROLE_USER")
-                            .githubAccessToken(accessToken)
-                            .enabled(true)
-                            .build();
-                    userRepository.save(user);
-                }
+                user = resolveOrProvisionGithubUser(ghEmail, ghName, ghLogin, accessToken);
                 jwtToken = authService.generateUserToken(user.getEmail(), user.getRole());
             }
 
@@ -621,22 +634,48 @@ public class AuthController {
 
     /**
      * 6. Google Sign In / Sign Up Endpoint
-     * Verifies Google ID token via Google tokeninfo API,
+     * Verifies either a Google ID token (credential) via Google tokeninfo API
+     * OR a Google OAuth2 access token (accessToken) via Google userinfo API,
      * provisions or authenticates the user, and issues a PCR JWT token.
      * POST /api/v1/auth/google/signin
      */
     @PostMapping("/google/signin")
     public ResponseEntity<?> handleGoogleSignIn(@RequestBody java.util.Map<String, String> request) {
         String credential = request.get("credential");
-        if (credential == null || credential.isBlank()) {
-            return ResponseEntity.badRequest().body(AuthResponse.ofError("Google ID credential is required."));
+        String accessToken = request.get("accessToken");
+        if ((credential == null || credential.isBlank()) && (accessToken == null || accessToken.isBlank())) {
+            return ResponseEntity.badRequest().body(AuthResponse.ofError("Google credential or access token is required."));
         }
 
         try {
-            // Verify Google ID token using Google's tokeninfo API
-            String verifyUrl = "https://oauth2.googleapis.com/tokeninfo?id_token=" + credential;
-            ResponseEntity<java.util.Map> response = restTemplate.getForEntity(verifyUrl, java.util.Map.class);
-            java.util.Map payload = response.getBody();
+            java.util.Map payload;
+            if (credential != null && !credential.isBlank()) {
+                // Verify Google ID token using Google's tokeninfo API
+                String verifyUrl = "https://oauth2.googleapis.com/tokeninfo?id_token=" +
+                        java.net.URLEncoder.encode(credential.trim(), java.nio.charset.StandardCharsets.UTF_8);
+                ResponseEntity<java.util.Map> response = restTemplate.getForEntity(verifyUrl, java.util.Map.class);
+                payload = response.getBody();
+
+                if (payload != null && googleClientId != null && !googleClientId.isBlank()) {
+                    Object aud = payload.get("aud");
+                    if (aud == null || !googleClientId.trim().equals(String.valueOf(aud).trim())) {
+                        return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
+                                .body(AuthResponse.ofError("Google token audience mismatch."));
+                    }
+                }
+            } else {
+                // Verify Google OAuth2 access token using Google's userinfo API
+                org.springframework.http.HttpHeaders headers = new org.springframework.http.HttpHeaders();
+                headers.setBearerAuth(accessToken.trim());
+                org.springframework.http.HttpEntity<Void> entity = new org.springframework.http.HttpEntity<>(headers);
+                ResponseEntity<java.util.Map> response = restTemplate.exchange(
+                        "https://www.googleapis.com/oauth2/v3/userinfo",
+                        org.springframework.http.HttpMethod.GET,
+                        entity,
+                        java.util.Map.class
+                );
+                payload = response.getBody();
+            }
 
             if (payload == null || !payload.containsKey("email")) {
                 return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
@@ -697,10 +736,49 @@ public class AuthController {
                     user.getUsername()
             ));
         } catch (Exception e) {
+            log.warn("Google authentication failed: {}", e.getMessage());
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(
                     AuthResponse.ofError("Google authentication failed: " + e.getMessage())
             );
         }
+    }
+
+    /**
+     * Stateless sign-out confirmation endpoint.
+     * POST /api/v1/auth/signout
+     */
+    @PostMapping("/signout")
+    public ResponseEntity<?> signOut() {
+        return ResponseEntity.ok(java.util.Map.of("success", true, "message", "Signed out successfully."));
+    }
+
+    private User resolveOrProvisionGithubUser(String ghEmail, String ghName, String ghLogin, String accessToken) {
+        Optional<User> userOpt = userRepository.findByEmail(ghEmail);
+        if (userOpt.isPresent()) {
+            User user = userOpt.get();
+            user.setGithubAccessToken(accessToken);
+            if (user.getName() == null && ghName != null) {
+                user.setName(ghName);
+            }
+            return userRepository.save(user);
+        }
+
+        String candidateUsername = (ghLogin != null ? ghLogin.toLowerCase().replaceAll("[^a-z0-9_]", "") : "user");
+        if (candidateUsername.length() < 3) candidateUsername = candidateUsername + "_dev";
+        if (userRepository.existsByUsernameIgnoreCase(candidateUsername)) {
+            candidateUsername = candidateUsername + "_" + (System.currentTimeMillis() % 10000);
+        }
+
+        User user = User.builder()
+                .email(ghEmail)
+                .name(ghName != null ? ghName : ghLogin)
+                .username(candidateUsername)
+                .password(passwordEncoder.encode(java.util.UUID.randomUUID().toString()))
+                .role("ROLE_USER")
+                .githubAccessToken(accessToken)
+                .enabled(true)
+                .build();
+        return userRepository.save(user);
     }
 
     /**

@@ -6,6 +6,7 @@
 import React, { useEffect, useState } from 'react';
 import { Navigate, useLocation } from 'react-router-dom';
 import apiClient from '../api/apiClient';
+import { authService } from '../services/authService';
 
 interface ProtectedRouteProps {
   children: React.ReactElement;
@@ -17,10 +18,10 @@ export const ProtectedRoute: React.FC<ProtectedRouteProps> = ({ children }) => {
 
   useEffect(() => {
     const verifyToken = async () => {
-      // If we are currently handling an OAuth redirect callback with ?code=...,
-      // do not redirect to '/' prematurely; allow the page component to complete the exchange.
+      // If we are currently handling an OAuth redirect callback with ?code=... or ?error=...,
+      // do not redirect to '/' prematurely; allow the page component to complete or display the error.
       const urlParams = new URLSearchParams(window.location.search);
-      if (urlParams.has('code')) {
+      if (urlParams.has('code') || urlParams.has('error')) {
         setIsAuthenticated(true);
         return;
       }
@@ -36,13 +37,13 @@ export const ProtectedRoute: React.FC<ProtectedRouteProps> = ({ children }) => {
         if (response.data && response.data.authenticated) {
           setIsAuthenticated(true);
         } else {
+          authService.signOut();
           setIsAuthenticated(false);
         }
       } catch (err) {
         // Fail-safe security: any network error, invalid token, or 401 must reject access rather than failing open
         console.warn('Auth check endpoint responded with error. Rejecting session:', err);
-        localStorage.removeItem('pcr_auth_token');
-        localStorage.removeItem('pcr_token');
+        authService.signOut();
         setIsAuthenticated(false);
       }
     };

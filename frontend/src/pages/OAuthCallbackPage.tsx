@@ -52,15 +52,21 @@ export const OAuthCallbackPage: React.FC = () => {
       return;
     }
 
+    const redirectUri =
+      import.meta.env.VITE_GITHUB_OAUTH_REDIRECT_URI ||
+      `${window.location.origin}${window.location.pathname}`;
+
     apiClient.post('/auth/github/callback', {
       code,
       state: state || expectedState || '',
+      redirect_uri: redirectUri,
     })
       .then((res) => {
         const data = res.data;
         if (data && data.success) {
           if (data.token) {
             localStorage.setItem('pcr_token', data.token);
+            localStorage.setItem('pcr_auth_provider', 'github');
             if (data.email) localStorage.setItem('pcr_user_email', data.email);
             if (data.name) localStorage.setItem('pcr_user_name', data.name);
             if (data.username) localStorage.setItem('pcr_user_username', data.username);

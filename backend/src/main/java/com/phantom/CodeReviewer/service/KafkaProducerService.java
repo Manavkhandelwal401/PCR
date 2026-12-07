@@ -15,10 +15,14 @@ import java.util.concurrent.TimeUnit;
 public class KafkaProducerService {
     private static final String TOPIC = "code-review-topic";
 
-    @Autowired
+    @Autowired(required = false)
     private KafkaTemplate<String, Map<String, Object>> kafkaTemplate;
 
     public void sendWebhookEvent(Map<String, Object> payLoad){
+        if (kafkaTemplate == null) {
+            log.warn("Kafka is disabled in this environment; skipping webhook publish to topic {}.", TOPIC);
+            throw new IllegalStateException("Kafka messaging is disabled in this environment.");
+        }
         try {
             CompletableFuture<SendResult<String, Map<String, Object>>> future = kafkaTemplate.send(TOPIC, payLoad);
             SendResult<String, Map<String, Object>> result = future.get(5, TimeUnit.SECONDS);

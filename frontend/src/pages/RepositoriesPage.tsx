@@ -173,8 +173,7 @@ export const RepositoriesPage: React.FC = () => {
       const state = res.data.state;
       localStorage.setItem('pcr_oauth_state', state);
       sessionStorage.setItem('pcr_oauth_state', state);
-      // prompt=consent forces GitHub to re-render authorization screen, preventing silent/auto-login into previous user's GitHub session
-      const authUrl = `https://github.com/login/oauth/authorize?client_id=${GITHUB_OAUTH_CLIENT_ID}&redirect_uri=${encodeURIComponent(GITHUB_OAUTH_REDIRECT_URI)}&scope=${encodeURIComponent('read:user user:email repo')}&state=${encodeURIComponent(state)}&prompt=select_account`;
+      const authUrl = `https://github.com/login/oauth/authorize?client_id=${encodeURIComponent(GITHUB_OAUTH_CLIENT_ID)}&redirect_uri=${encodeURIComponent(GITHUB_OAUTH_REDIRECT_URI)}&scope=${encodeURIComponent('read:user user:email repo')}&state=${encodeURIComponent(state)}`;
       window.location.href = authUrl;
     } catch (e: any) {
       console.error('Failed to obtain server-signed OAuth state:', e);
@@ -295,6 +294,9 @@ export const RepositoriesPage: React.FC = () => {
             if (data.token) {
               localStorage.setItem('pcr_token', data.token);
               localStorage.setItem('pcr_user_email', authedEmail);
+              if (!localStorage.getItem('pcr_auth_provider')) {
+                localStorage.setItem('pcr_auth_provider', 'github');
+              }
               if (data.name) localStorage.setItem('pcr_user_name', data.name);
               if (data.username) localStorage.setItem('pcr_user_username', data.username);
             }
@@ -373,12 +375,15 @@ export const RepositoriesPage: React.FC = () => {
 
   // Sync connected repositories & verify connection with backend database on mount
   useEffect(() => {
+    const searchParams = new URLSearchParams(window.location.search);
+    if (searchParams.has('code') || searchParams.has('error') || oauthExchangedRef.current || isFetchingGithub) {
+      return;
+    }
+
     if (userEmail && userEmail !== 'anonymous') {
       import('../services/authService').then(({ authService }) => {
         authService.checkAuth().then((authData) => {
-          // Do not wipe credentials if OAuth callback is currently executing or just exchanged
-          const hasCodeInUrl = new URLSearchParams(window.location.search).has('code');
-          if (hasCodeInUrl || oauthExchangedRef.current || isFetchingGithub) {
+          if (oauthExchangedRef.current || isFetchingGithub) {
             return;
           }
           if (authData.authenticated && authData.githubConnected === false) {
@@ -416,7 +421,7 @@ export const RepositoriesPage: React.FC = () => {
           .catch((err) => console.log('Notice: Could not load backend connected repos yet:', err));
       });
     }
-  }, [userEmail, GH_CONNECTED_KEY, GH_PROFILE_KEY, GH_REPOS_KEY, GH_USER_KEY]);
+  }, [userEmail, isFetchingGithub, GH_CONNECTED_KEY, GH_PROFILE_KEY, GH_REPOS_KEY, GH_USER_KEY]);
 
   // Restore the authoritative list from GitHub after a successful link. This
   // also repairs old sessions that saved an empty callback response.
